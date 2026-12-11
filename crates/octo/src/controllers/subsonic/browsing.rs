@@ -2,6 +2,8 @@
 //! artist or album is Navidrome's merged with what the catalog has that the library lacks.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
@@ -19,6 +21,8 @@ use super::caller_checks::{SubsonicCall, as_json, file, listener_name};
 use crate::app::AppState;
 use crate::http::error::{AppError, AppResult};
 use crate::http::routes::RouteSet;
+use crate::services::family::LibraryScope;
+use crate::services::framework::{InFlight, MemoryCache};
 use crate::services::i_music_metadata_service::IMusicMetadataService;
 use crate::services::metadata::Reach;
 use crate::services::soulseek::next_up_lists::ListKind;
@@ -240,6 +244,152 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         .await);
     };
 
+    let deezer_albums = outside_albums_for_library_artist(
+        &state,
+        &artist_name,
+        &artist_mbid,
+        &local_artist_id,
+        &local_albums,
+        scope,
+    )
+    .await;
+
+    let mut merged_albums = local_albums;
+    for deezer_album in &deezer_albums {
+        merged_albums.push(Value::Object(builder.convert_album_to_json(deezer_album)));
+    }
+
+    if let Some(artist_dict) = artist_data.as_object_mut() {
+        let count = merged_albums.len();
+        artist_dict.insert("album".into(), Value::Array(merged_albums));
+        artist_dict.insert("albumCount".into(), count.into());
+    }
+
+    Ok(builder
+        .create_merged_response(&format, "artist", &artist_data)
+        .into_response())
+}
+
+/// The catalog albums a library artist's page gains: what the catalog lists for the artist that
+/// the library's own albums (`local_albums`, as JSON objects with a `name` and an `id`) do not
+/// already hold. Each says how much of it the library holds when it holds some. Shared by
+/// `getArtist` and the Navidrome-native artist page, so both kinds of client get the same list.
+///
+/// `artist_mbid` is Navidrome's MusicBrainz id for the artist, or empty; it breaks ties between
+/// artists of one name. `local_artist_id` is the library artist's id, which every album names.
+pub(crate) async fn outside_albums_for_library_artist(
+    state: &AppState,
+    artist_name: &str,
+    artist_mbid: &str,
+    local_artist_id: &str,
+    local_albums: &[Value],
+    scope: LibraryScope,
+) -> Vec<Album> {
+    let pages = &state.library_artist_pages;
+    let mut library_ids: Vec<&str> = local_albums
+        .iter()
+        .filter_map(|album| album.get("id").and_then(Value::as_str))
+        .collect();
+    library_ids.sort_unstable();
+    // Whatever changes the answer is in the key: who asks, which artist, and the albums the
+    // library holds (an album that lands in it makes a new page).
+    let key = format!(
+        "{scope:?}\u{1f}{local_artist_id}\u{1f}{artist_name}\u{1f}{artist_mbid}\u{1f}{}",
+        library_ids.join(",")
+    );
+    if let Some(kept) = pages.cache.get(&key) {
+        return kept.as_ref().clone();
+    }
+
+    // The page and the artist's own record ask for this at the same moment: one of them does
+    // the work and the other has its answer.
+    let (task_state, task_key) = (state.clone(), key.clone());
+    let (name, mbid, artist_id, locals) = (
+        artist_name.to_string(),
+        artist_mbid.to_string(),
+        local_artist_id.to_string(),
+        local_albums.to_vec(),
+    );
+    let built = pages
+        .flights
+        .run(&key, async move {
+            let albums = Arc::new(
+                build_outside_albums_for_library_artist(
+                    &task_state,
+                    &name,
+                    &mbid,
+                    &artist_id,
+                    &locals,
+                    scope,
+                )
+                .await,
+            );
+            // An empty answer may be the catalog being unreachable, not an artist it lacks:
+            // it is not kept, so the next visit asks again.
+            if !albums.is_empty() {
+                let size = (albums.len() as u64 + 1) * ARTIST_PAGE_ALBUM_BYTES;
+                task_state.library_artist_pages.cache.set(
+                    task_key,
+                    Arc::clone(&albums),
+                    size,
+                    ARTIST_PAGE_KEPT_FOR,
+                );
+            }
+            albums
+        })
+        .await;
+    built.as_ref().clone()
+}
+
+/// How long a library artist's catalog albums are kept for the next visit. Short, because the
+/// catalog's counts and the library's holdings fill in as it is asked again.
+const ARTIST_PAGE_KEPT_FOR: Duration = Duration::from_secs(90);
+/// What one kept album is counted as, in bytes, against the store's limit.
+const ARTIST_PAGE_ALBUM_BYTES: u64 = 2048;
+/// The store's limit: about four thousand albums.
+const ARTIST_PAGE_STORE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The catalog albums of library artists' pages, kept briefly and shared while being worked out.
+pub struct LibraryArtistPages {
+    cache: MemoryCache<Arc<Vec<Album>>>,
+    flights: InFlight<Arc<Vec<Album>>>,
+}
+
+impl LibraryArtistPages {
+    pub fn new() -> Self {
+        Self {
+            cache: MemoryCache::new(ARTIST_PAGE_STORE_BYTES),
+            flights: InFlight::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl LibraryArtistPages {
+    /// How many artists' albums are kept.
+    pub(crate) fn kept(&self) -> usize {
+        self.cache.stats().entries
+    }
+}
+
+impl Default for LibraryArtistPages {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// [`outside_albums_for_library_artist`] without the store: the catalog asked and the albums
+/// settled against the library.
+async fn build_outside_albums_for_library_artist(
+    state: &AppState,
+    artist_name: &str,
+    artist_mbid: &str,
+    local_artist_id: &str,
+    local_albums: &[Value],
+    scope: LibraryScope,
+) -> Vec<Album> {
+    let clock = std::time::Instant::now();
+    let metadata = &state.metadata_service;
     let local_album_titles: Vec<String> = local_albums
         .iter()
         .filter_map(|album| album.as_object()?.get("name").and_then(to_text))
@@ -249,7 +399,7 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
     // a direct Deezer URL relation, otherwise by combining MusicBrainz release-group titles
     // with the library's own albums and refusing to fall back to an unverified namesake.
     let mb_links = if !artist_mbid.is_empty() {
-        state.music_brainz.artist_catalog_links(&artist_mbid).await
+        state.music_brainz.artist_catalog_links(artist_mbid).await
     } else {
         None
     };
@@ -259,19 +409,19 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         .and_then(|links| links.deezer_artist_id.as_deref())
     {
         metadata
-            .get_artist_albums_by_catalog_id(&artist_name, deezer_id)
+            .get_artist_albums_by_catalog_id(artist_name, deezer_id)
             .await
     } else {
         // The first hit is not reliably this artist: a bigger act whose name contains this one
         // can come first. Of the few asked for, the one with this exact name is.
         let deezer_artists: Vec<_> = metadata
-            .search_artists(&artist_name, 5)
+            .search_artists(artist_name, 5)
             .await
             .into_iter()
-            .filter(|found| SongIdentity::same_artist_name(&found.name, &artist_name))
+            .filter(|found| SongIdentity::same_artist_name(&found.name, artist_name))
             .collect();
         if let Some(deezer_artist) = deezer_artists.first()
-            && SongIdentity::same_artist_name(&deezer_artist.name, &artist_name)
+            && SongIdentity::same_artist_name(&deezer_artist.name, artist_name)
         {
             let provider = deezer_artist.external_provider.as_deref().unwrap_or_default();
             let external_id = deezer_artist.external_id.as_deref().unwrap_or_default();
@@ -294,14 +444,15 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
         }
     };
 
+    let catalog_ms = clock.elapsed().as_millis();
     // Fill artist info for each album (Deezer API doesn't include it in artist/albums endpoint)
     // Use local artist ID and name so albums link back to the local artist
     for album in &mut deezer_albums {
         if album.artist.is_empty() {
-            album.artist = artist_name.clone();
+            album.artist = artist_name.to_string();
         }
         if album.artist_id.as_deref().unwrap_or("").is_empty() {
-            album.artist_id = Some(local_artist_id.clone());
+            album.artist_id = Some(local_artist_id.to_string());
         }
     }
 
@@ -313,26 +464,21 @@ pub async fn get_artist(State(state): State<AppState>, req: Request) -> AppResul
 
     // Each outside album says how much of it the library holds; one the page's own albums hold
     // whole, or by name, is left out.
-    let deezer_albums = settle_artist_albums(&state, deezer_albums, &local_albums, scope.clone()).await;
+    let found = deezer_albums.len();
+    let settle_clock = std::time::Instant::now();
+    let deezer_albums = settle_artist_albums(state, deezer_albums, local_albums, scope).await;
+    tracing::info!(
+        "library artist '{artist_name}': {found} catalog albums in {catalog_ms} ms, settled against the library in {} ms",
+        settle_clock.elapsed().as_millis()
+    );
 
-    let mut merged_albums = local_albums;
-    for deezer_album in &deezer_albums {
-        if deezer_album.owned_count.is_some()
-            || !local_album_names.contains(&SongIdentity::key(&deezer_album.title))
-        {
-            merged_albums.push(Value::Object(builder.convert_album_to_json(deezer_album)));
-        }
-    }
-
-    if let Some(artist_dict) = artist_data.as_object_mut() {
-        let count = merged_albums.len();
-        artist_dict.insert("album".into(), Value::Array(merged_albums));
-        artist_dict.insert("albumCount".into(), count.into());
-    }
-
-    Ok(builder
-        .create_merged_response(&format, "artist", &artist_data)
-        .into_response())
+    deezer_albums
+        .into_iter()
+        .filter(|deezer_album| {
+            deezer_album.owned_count.is_some()
+                || !local_album_names.contains(&SongIdentity::key(&deezer_album.title))
+        })
+        .collect()
 }
 
 /// Enriches local albums with Deezer songs.

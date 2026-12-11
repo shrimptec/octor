@@ -27,6 +27,8 @@ use super::action_helpers::{
     error_object, file_reply, int_try_parse, is_octo_playlist_id, materialize_station, native_username,
     playlist_stations, queue_refresh_if_stale, written_body,
 };
+use super::album_ownership::scope_of;
+use super::browsing::outside_albums_for_library_artist;
 use super::held;
 use super::playlists::{family_action_of, held_outside_ids, held_row, run_family_action, to_node};
 use crate::app::AppState;
@@ -110,6 +112,15 @@ pub async fn answer(state: &AppState, request: &NativeRequest<'_>) -> Result<Opt
         return Ok(Some(artist));
     }
     if let Some(albums) = try_serve_native_artist_albums(state, request).await {
+        return Ok(Some(albums));
+    }
+
+    // The same page for an artist the library already has: Navidrome's own albums, with the
+    // catalog's the library lacks added, as `getArtist` adds them for a Subsonic-mode client.
+    if let Some(artist) = try_inject_native_library_artist(state, request).await {
+        return Ok(Some(artist));
+    }
+    if let Some(albums) = try_inject_native_library_artist_albums(state, request).await {
         return Ok(Some(albums));
     }
 
@@ -526,6 +537,25 @@ fn native_array(raw: &RawRelayResult) -> Option<Vec<Node>> {
 /// The appended list with the upstream's allowlisted headers (but its own `X-Total-Count`),
 /// written to the response body.
 fn written_with_upstream_headers(raw: &RawRelayResult, rows: Vec<Node>) -> Response {
+    let total = rows.len();
+    written_with_upstream_total(raw, rows, total)
+}
+
+/// [`written_with_upstream_headers`] for a page of a longer list: `X-Total-Count` is the whole
+/// list's length, not the page's.
+fn written_with_upstream_total(raw: &RawRelayResult, rows: Vec<Node>, total: usize) -> Response {
+    let mut headers = upstream_headers(raw);
+    headers.insert(HeaderName::from_static("x-total-count"), HeaderValue::from(total));
+    let body = Node::Array(rows).to_json_string(false).into_bytes();
+    written_json(
+        body,
+        headers,
+        raw.content_type.as_deref().unwrap_or("application/json"),
+    )
+}
+
+/// The upstream's allowlisted headers, without its `X-Total-Count`.
+fn upstream_headers(raw: &RawRelayResult) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for (name, value) in &raw.response_headers {
         if name.eq_ignore_ascii_case("X-Total-Count") {
@@ -538,16 +568,7 @@ fn written_with_upstream_headers(raw: &RawRelayResult, rows: Vec<Node>) -> Respo
             headers.insert(name, value);
         }
     }
-    headers.insert(
-        HeaderName::from_static("x-total-count"),
-        HeaderValue::from(rows.len()),
-    );
-    let body = Node::Array(rows).to_json_string(false).into_bytes();
-    written_json(
-        body,
-        headers,
-        raw.content_type.as_deref().unwrap_or("application/json"),
-    )
+    headers
 }
 
 /// Serializes one external Song into Navidrome's native song JSON shape. Only the fields a
@@ -884,6 +905,300 @@ async fn try_serve_native_artist_albums(state: &AppState, request: &NativeReques
     );
     let body = octo_core::json::to_string(&Value::Array(rows));
     Some(written_json(body.into_bytes(), headers, "application/json"))
+}
+
+/// The query keys the native album list carries when a client asks for one artist's albums: the
+/// window, the order, and the library filters. Any other key (a search term, a genre, a starred
+/// or year filter) makes it a different list, which stays Navidrome's own.
+const ARTIST_ALBUMS_KEYS: [&str; 7] = [
+    "_start",
+    "_end",
+    "_sort",
+    "_order",
+    "artist_id",
+    "library_id",
+    "missing",
+];
+
+/// An artist the library has, as its id is a Navidrome id and not one of Octo's.
+fn is_library_artist_id(state: &AppState, id: &str) -> bool {
+    !id.is_empty()
+        && state.external_id_registry.lookup(id).is_none()
+        && !state.local_library.parse_song_id(id).0
+}
+
+/// The one library artist a native album list is for: `GET /api/album?artist_id={id}` with no
+/// other filter, as an artist page and a discography list ask for it. `None` for any other list,
+/// for several artists, and for an outside artist (`try_serve_native_artist_albums` answers those).
+fn library_artist_of_album_list(state: &AppState, request: &NativeRequest<'_>) -> Option<String> {
+    if request.method != Method::GET || !request.endpoint.eq_ignore_ascii_case("api/album") {
+        return None;
+    }
+    if request.parameters.keys().any(|key| {
+        !ARTIST_ALBUMS_KEYS
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(key))
+    }) {
+        return None;
+    }
+    // The parameter map keeps one value per name, so the request's own query says whether the
+    // artist was named once.
+    let sent: Vec<String> = match request.proxy.incoming() {
+        Some(incoming) => incoming
+            .query_collection()
+            .get("artist_id")
+            .map(<[String]>::to_vec)
+            .unwrap_or_default(),
+        None => request.parameters.get("artist_id").cloned().into_iter().collect(),
+    };
+    let [id] = sent.as_slice() else {
+        return None;
+    };
+    let id = id.trim();
+    is_library_artist_id(state, id).then(|| id.to_string())
+}
+
+/// What Navidrome holds of a library artist and what the catalog adds to it.
+struct LibraryArtistAlbums {
+    /// Navidrome's own albums of the artist, as its list gave them (every one, in the order
+    /// the request asked for).
+    library: Vec<Node>,
+    /// The first of those answers, for its headers and content type.
+    raw: RawRelayResult,
+    /// The catalog's albums the library lacks, each as the native album row.
+    outside: Vec<Node>,
+}
+
+/// The library artist's albums (relayed from Navidrome with `parameters`, widened to the whole
+/// list) and the catalog's albums the library lacks, worked out the way `getArtist` works them
+/// out. `None` when Navidrome does not answer as expected or the catalog adds nothing, so the
+/// request goes on as Navidrome's own.
+async fn library_artist_albums(
+    state: &AppState,
+    request: &NativeRequest<'_>,
+    artist_id: &str,
+    parameters: &Parameters,
+) -> Option<LibraryArtistAlbums> {
+    // Who the artist is: the name and MusicBrainz id the catalog match goes by.
+    let artist_raw = request
+        .proxy
+        .relay_raw(
+            &format!("api/artist/{artist_id}"),
+            std::iter::empty::<(&str, &str)>(),
+        )
+        .await
+        .ok()?;
+    if artist_raw.status != 200 {
+        return None;
+    }
+    let artist = Node::parse(std::str::from_utf8(&artist_raw.body).ok()?).ok()?;
+    let name = artist.get("name").and_then(non_null_text)?;
+    let mbid = artist
+        .get("mbzArtistId")
+        .and_then(non_null_text)
+        .unwrap_or_default();
+
+    // The whole list of the library's albums, not the window the client asked for: the
+    // catalog's albums are weighed against every one of them, and the window is cut after.
+    let mut whole = parameters.clone();
+    whole.insert("_start".to_string(), "0".to_string());
+    whole.insert("_end".to_string(), "-1".to_string());
+    let raw = request.proxy.relay_raw("api/album", &whole).await.ok()?;
+    if raw.status != 200 {
+        return None;
+    }
+    let library = native_array(&raw)?;
+    // A row Navidrome keeps for a file that went missing is not an album the page holds.
+    let held: Vec<&Node> = library
+        .iter()
+        .filter(|row| !matches!(row.get("missing"), Some(Node::Bool(true))))
+        .collect();
+    let local_values: Vec<Value> = held.iter().map(|row| row.to_value()).collect();
+
+    let viewer = native_viewer(state, request);
+    let albums = outside_albums_for_library_artist(
+        state,
+        &name,
+        &mbid,
+        artist_id,
+        &local_values,
+        scope_of(Some(&viewer.caller)),
+    )
+    .await;
+    if albums.is_empty() {
+        return None;
+    }
+
+    // Newer Navidrome is multi-library and rows carry a libraryId: the catalog's albums take
+    // the one the artist's own albums are in.
+    let library_id = library
+        .first()
+        .and_then(|first| first.get("libraryId"))
+        .filter(|id| !matches!(id, Node::Null))
+        .and_then(|id| int_try_parse(&node_text(id)))
+        .unwrap_or(1);
+    let outside = albums
+        .iter()
+        .map(|album| {
+            to_node(&native_album_object_with(
+                album,
+                library_id,
+                native_album_seconds(state, album),
+            ))
+        })
+        .collect();
+    Some(LibraryArtistAlbums {
+        library,
+        raw,
+        outside,
+    })
+}
+
+/// Native albums by a library artist: `GET /api/album?artist_id={library artist id}`, the list
+/// an artist page and a discography list show. Navidrome's rows with the catalog's albums the
+/// library lacks added in the order asked for, paged and counted as one list.
+async fn try_inject_native_library_artist_albums(
+    state: &AppState,
+    request: &NativeRequest<'_>,
+) -> Option<Response> {
+    let artist_id = library_artist_of_album_list(state, request)?;
+    let found = library_artist_albums(state, request, &artist_id, request.parameters).await?;
+
+    let sort = request
+        .parameters
+        .get("_sort")
+        .map(|sort| sort.trim().to_ascii_lowercase());
+    let descending = request
+        .parameters
+        .get("_order")
+        .is_some_and(|order| order.trim().eq_ignore_ascii_case("DESC"));
+    let merged = merge_outside_albums(found.library, found.outside, sort.as_deref(), descending);
+
+    let total = merged.len();
+    let start = page_number(request.parameters, "_start").unwrap_or(0).max(0);
+    let end = page_number(request.parameters, "_end").unwrap_or(0);
+    Some(written_with_upstream_total(
+        &found.raw,
+        page(&merged, start, end),
+        total,
+    ))
+}
+
+/// The library's albums with the catalog's put among them where the list's order puts them:
+/// by year or by name when the list is sorted by one of those, after the library's own for any
+/// other order (play count, rating, date added: the catalog's albums have none of those). The
+/// library's own rows are never reordered, only the catalog's are placed among them.
+pub(crate) fn merge_outside_albums(
+    library: Vec<Node>,
+    outside: Vec<Node>,
+    sort: Option<&str>,
+    descending: bool,
+) -> Vec<Node> {
+    match sort {
+        Some("max_year" | "year") => merge_by_key(library, outside, descending, |row| {
+            row.get("maxYear")
+                .and_then(|year| int_try_parse(&node_text(year)))
+                .map_or(0_i64, i64::from)
+        }),
+        Some("name") => merge_by_key(library, outside, descending, |row| {
+            row.get("name")
+                .and_then(non_null_text)
+                .unwrap_or_default()
+                .to_lowercase()
+        }),
+        _ => {
+            let mut rows = library;
+            rows.extend(outside);
+            rows
+        }
+    }
+}
+
+/// `outside` sorted by `key` and merged into `library`, which is already in that order.
+fn merge_by_key<K: Ord>(
+    library: Vec<Node>,
+    mut outside: Vec<Node>,
+    descending: bool,
+    key: impl Fn(&Node) -> K,
+) -> Vec<Node> {
+    outside.sort_by(|a, b| {
+        if descending {
+            key(b).cmp(&key(a))
+        } else {
+            key(a).cmp(&key(b))
+        }
+    });
+    let mut merged = Vec::with_capacity(library.len() + outside.len());
+    let mut outside = outside.into_iter().peekable();
+    for row in library {
+        while let Some(next) = outside.peek() {
+            let first = if descending {
+                key(next) > key(&row)
+            } else {
+                key(next) < key(&row)
+            };
+            if !first {
+                break;
+            }
+            merged.extend(outside.next());
+        }
+        merged.push(row);
+    }
+    merged.extend(outside);
+    merged
+}
+
+/// Native artist: `GET /api/artist/{library artist id}`, with the catalog's albums the library
+/// lacks counted in the artist's album count, as the page lists them.
+async fn try_inject_native_library_artist(state: &AppState, request: &NativeRequest<'_>) -> Option<Response> {
+    if request.method != Method::GET {
+        return None;
+    }
+    let artist_id = leaf_id(request.endpoint, "api/artist/")?;
+    if !is_library_artist_id(state, &artist_id) {
+        return None;
+    }
+    let raw = request
+        .proxy
+        .relay_raw(request.endpoint, request.parameters)
+        .await
+        .ok()?;
+    if raw.status != 200 {
+        return None;
+    }
+    let mut artist = Node::parse(std::str::from_utf8(&raw.body).ok()?).ok()?;
+    if !artist.is_object() {
+        return None;
+    }
+
+    let mut albums_of = Parameters::new();
+    albums_of.insert("artist_id".to_string(), artist_id.clone());
+    let found = library_artist_albums(state, request, &artist_id, &albums_of).await?;
+    let added = i64::try_from(found.outside.len()).ok()?;
+
+    let fields = artist.as_object_mut()?;
+    add_to_count(fields.get_mut("albumCount"), added);
+    if let Some(Node::Object(stats)) = fields.get_mut("stats") {
+        for role in stats.values_mut() {
+            if let Node::Object(role_stats) = role {
+                add_to_count(role_stats.get_mut("albumCount"), added);
+            }
+        }
+    }
+    Some(written_json(
+        artist.to_json_string(false).into_bytes(),
+        upstream_headers(&raw),
+        raw.content_type.as_deref().unwrap_or("application/json"),
+    ))
+}
+
+/// `count` raised by `added` when it is a whole number.
+fn add_to_count(count: Option<&mut Node>, added: i64) {
+    if let Some(node) = count
+        && let Some(current) = int_try_parse(&node_text(node))
+    {
+        *node = Node::Number((i64::from(current) + added).to_string());
+    }
 }
 
 /// An outside artist's albums, each naming the artist and linking back to the artist's own

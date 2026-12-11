@@ -299,6 +299,8 @@ pub struct AppInner {
     pub edit_written: Arc<EditWritten>,
     /// `AlbumOwnership`: how much of an outside album the library holds.
     pub album_ownership: Arc<AlbumOwnership>,
+    /// The catalog albums of library artists' pages, kept briefly and shared while worked out.
+    pub library_artist_pages: Arc<crate::controllers::subsonic::browsing::LibraryArtistPages>,
     /// `StartupValidationOrchestrator` over the `IStartupValidator`s (`SubsonicStartupValidator`,
     /// then `SoulseekStartupValidator`). Run by
     /// [`crate::host::run`] before the listener binds.
@@ -4569,6 +4571,7 @@ impl AppState {
             navidrome_playlist_api: navidrome.navidrome_playlist_api,
             library_snapshot,
             album_ownership,
+            library_artist_pages: Arc::default(),
             startup_validation: navidrome.startup_validation,
             deezer_rate_limiter: clients.deezer_rate_limiter,
             deezer_client: clients.deezer_client,
@@ -5148,6 +5151,7 @@ impl AppState {
             navidrome_playlist_api: navidrome.navidrome_playlist_api,
             library_snapshot,
             album_ownership,
+            library_artist_pages: Arc::default(),
             startup_validation: navidrome.startup_validation,
             deezer_rate_limiter: clients.deezer_rate_limiter,
             deezer_client: clients.deezer_client,

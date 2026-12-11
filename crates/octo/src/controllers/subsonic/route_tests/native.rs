@@ -83,7 +83,9 @@ impl Respond for FakeServers {
 
         // Navidrome's native API, for a library artist only.
         if path == "/api/artist/ar-1" {
-            return json(r#"{"id":"ar-1","name":"Test Artist","albumCount":1,"songCount":2,"size":1}"#);
+            return json(
+                r#"{"id":"ar-1","name":"Test Artist","albumCount":1,"songCount":2,"size":1,"stats":{"albumartist":{"albumCount":1,"songCount":2},"artist":{"albumCount":2,"songCount":3}}}"#,
+            );
         }
         if path == "/api/album" && query_value(request, "name").as_deref() == Some("Look Back") {
             return json(
@@ -91,7 +93,19 @@ impl Respond for FakeServers {
             );
         }
         if path == "/api/album" && query_value(request, "artist_id").as_deref() == Some("ar-1") {
-            return json(r#"[{"id":"al-1","name":"Test Album","albumArtistId":"ar-1"}]"#)
+            return json(
+                r#"[{"id":"al-1","name":"Test Album","albumArtistId":"ar-1","maxYear":2001,"libraryId":1}]"#,
+            )
+            .insert_header("X-Total-Count", "1");
+        }
+        // An artist the catalog has no match for: the name is on none of its artists.
+        if path == "/api/artist/ar-3" {
+            return json(
+                r#"{"id":"ar-3","name":"Nobody At All","albumCount":1,"songCount":2,"size":1,"stats":{"albumartist":{"albumCount":1}}}"#,
+            );
+        }
+        if path == "/api/album" && query_value(request, "artist_id").as_deref() == Some("ar-3") {
+            return json(r#"[{"id":"al-3","name":"Quiet Record","albumArtistId":"ar-3","maxYear":1999}]"#)
                 .insert_header("X-Total-Count", "1");
         }
         if path.ends_with("/rest/ping") {
@@ -153,6 +167,14 @@ fn names(list: &Value) -> Vec<&str> {
         .unwrap()
         .iter()
         .map(|album| album["name"].as_str().unwrap())
+        .collect()
+}
+
+/// The album names a native list answers, in its order.
+async fn album_names(app: &App, path: &str) -> Vec<String> {
+    names(&get(app, path).await.json())
+        .into_iter()
+        .map(String::from)
         .collect()
 }
 
@@ -329,21 +351,208 @@ async fn native_artist_albums_say_what_kind_of_release_they_are() {
 }
 
 #[tokio::test]
-async fn native_artist_a_library_artist_still_comes_from_navidrome() {
+async fn native_artist_a_library_artist_gains_the_albums_the_library_lacks() {
     let fixture = fixture().await;
+
+    // The page's albums, newest first as the client asks: the catalog's two among the library's
+    // one, by year, the library's own album once.
+    let list = get(
+        &fixture.app,
+        "/api/album?_start=0&_end=-1&_order=DESC&_sort=max_year&artist_id=ar-1",
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert_eq!(names(&list.json()), ["A Single", "Other Album", "Test Album"]);
+    assert_eq!(list.header("X-Total-Count"), Some("3"));
+
+    // The catalog's albums are native album rows that link back to the library artist, and the
+    // library's own row is the one Navidrome gave, untouched.
+    let rows = list.json();
+    assert_eq!(rows[1]["albumArtistId"], "ar-1");
+    assert_eq!(rows[1]["albumArtist"], "Test Artist");
+    assert_eq!(rows[1]["maxYear"], 2005);
+    assert_eq!(rows[2]["id"], "al-1");
+
+    // And the artist's own count says as many albums as the page lists, whichever role's count
+    // a client reads.
     let detail = get(&fixture.app, "/api/artist/ar-1").await.json();
     assert_eq!(detail["size"], 1);
+    assert_eq!(detail["songCount"], 2);
+    assert_eq!(detail["albumCount"], 3);
+    assert_eq!(detail["stats"]["albumartist"]["albumCount"], 3);
+    assert_eq!(detail["stats"]["artist"]["albumCount"], 4);
+    assert_eq!(detail["stats"]["albumartist"]["songCount"], 2);
+}
 
-    let list = get(&fixture.app, "/api/album?_start=0&_end=-1&artist_id=ar-1")
-        .await
-        .json();
-    let ids: Vec<&str> = list
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, ["al-1"]);
+#[tokio::test]
+async fn native_artist_a_library_artists_albums_take_the_order_asked() {
+    let fixture = fixture().await;
+    // Oldest first.
+    assert_eq!(
+        album_names(
+            &fixture.app,
+            "/api/album?_start=0&_end=-1&_order=ASC&_sort=max_year&artist_id=ar-1"
+        )
+        .await,
+        ["Test Album", "Other Album", "A Single"]
+    );
+    // By name: A Single, Other Album, Test Album; the library's album stays where it sorts.
+    assert_eq!(
+        album_names(
+            &fixture.app,
+            "/api/album?_start=0&_end=-1&_order=ASC&_sort=name&artist_id=ar-1"
+        )
+        .await,
+        ["A Single", "Other Album", "Test Album"]
+    );
+    // An order the catalog's albums have no value for (plays, ratings, date added) leaves the
+    // library's first.
+    assert_eq!(
+        album_names(
+            &fixture.app,
+            "/api/album?_start=0&_end=-1&_order=DESC&_sort=play_count&artist_id=ar-1"
+        )
+        .await,
+        ["Test Album", "Other Album", "A Single"]
+    );
+}
+
+#[tokio::test]
+async fn native_artist_a_library_artists_albums_honor_the_page_asked_and_count_them_all() {
+    let fixture = fixture().await;
+
+    let page = get(
+        &fixture.app,
+        "/api/album?_start=1&_end=2&_order=ASC&_sort=max_year&artist_id=ar-1",
+    )
+    .await;
+    assert_eq!(names(&page.json()), ["Other Album"]);
+    assert_eq!(page.header("X-Total-Count"), Some("3"));
+
+    // The client's count request: one row, the whole list's length.
+    let count = get(
+        &fixture.app,
+        "/api/album?_start=0&_end=1&_order=ASC&_sort=max_year&artist_id=ar-1",
+    )
+    .await;
+    assert_eq!(names(&count.json()), ["Test Album"]);
+    assert_eq!(count.header("X-Total-Count"), Some("3"));
+}
+
+#[tokio::test]
+async fn native_artist_a_library_artists_page_and_record_are_worked_out_once_and_kept() {
+    let fixture = fixture().await;
+    let albums_uri = "/api/album?_end=-1&_order=DESC&_sort=max_year&_start=0&artist_id=ar-1&missing=false";
+
+    // The page's two requests together share one piece of work, kept for the next visit.
+    let (detail, list) = tokio::join!(
+        get(&fixture.app, "/api/artist/ar-1"),
+        get(&fixture.app, albums_uri)
+    );
+    assert_eq!(detail.json()["albumCount"], 3);
+    assert_eq!(names(&list.json()), ["A Single", "Other Album", "Test Album"]);
+    assert_eq!(fixture.state.library_artist_pages.kept(), 1);
+
+    // The next visit gives the same page and keeps nothing more.
+    let again = get(&fixture.app, albums_uri).await;
+    assert_eq!(names(&again.json()), ["A Single", "Other Album", "Test Album"]);
+    assert_eq!(fixture.state.library_artist_pages.kept(), 1);
+
+    // Another way of sorting it is the same albums, so the same kept work.
+    let by_name = get(
+        &fixture.app,
+        "/api/album?_end=-1&_order=ASC&_sort=name&_start=0&artist_id=ar-1",
+    )
+    .await;
+    assert_eq!(names(&by_name.json()), ["A Single", "Other Album", "Test Album"]);
+    assert_eq!(fixture.state.library_artist_pages.kept(), 1);
+
+    // An artist the catalog adds nothing for keeps nothing: the catalog may only have been
+    // unreachable, and the next visit asks again.
+    get(&fixture.app, "/api/album?_end=-1&_start=0&artist_id=ar-3").await;
+    assert_eq!(fixture.state.library_artist_pages.kept(), 1);
+}
+
+#[tokio::test]
+async fn native_artist_a_library_artist_the_catalog_does_not_know_stays_navidromes() {
+    let fixture = fixture().await;
+
+    let list = get(&fixture.app, "/api/album?_start=0&_end=-1&artist_id=ar-3").await;
+    assert_eq!(names(&list.json()), ["Quiet Record"]);
+    assert_eq!(list.header("X-Total-Count"), Some("1"));
+
+    let detail = get(&fixture.app, "/api/artist/ar-3").await.json();
+    assert_eq!(detail["albumCount"], 1);
+    assert_eq!(detail["stats"]["albumartist"]["albumCount"], 1);
+}
+
+#[tokio::test]
+async fn native_artist_an_album_list_that_is_not_one_artists_page_stays_navidromes() {
+    let fixture = fixture().await;
+    let only_library = |list: Value| names(&list).into_iter().map(String::from).collect::<Vec<_>>();
+
+    // Another filter on the list makes it a different list.
+    for path in [
+        "/api/album?_start=0&_end=-1&artist_id=ar-1&starred=true",
+        "/api/album?_start=0&_end=-1&artist_id=ar-1&genre_id=g1",
+        "/api/album?_start=0&_end=-1&artist_id=ar-1&year=2001",
+    ] {
+        let list = get(&fixture.app, path).await;
+        assert_eq!(only_library(list.json()), ["Test Album"], "{path}");
+    }
+
+    // Two artists in one list are not one artist's page.
+    let two = get(
+        &fixture.app,
+        "/api/album?_start=0&_end=-1&artist_id=ar-1&artist_id=ar-3",
+    )
+    .await;
+    assert_eq!(only_library(two.json()), ["Test Album"]);
+
+    // A write to the artist goes to Navidrome as it came, answered as Navidrome answers it.
+    let put = send(&fixture.app, Method::PUT, "/api/artist/ar-1", &[], Body::empty()).await;
+    assert_eq!(put.json()["albumCount"], 1);
+}
+
+#[test]
+fn merging_the_catalogs_albums_never_reorders_the_librarys() {
+    let row = |name: &str, year: i64| {
+        octo_core::json::dom::Node::parse(&format!(r#"{{"name":"{name}","maxYear":{year}}}"#)).unwrap()
+    };
+    let titles = |rows: &[octo_core::json::dom::Node]| -> Vec<String> {
+        rows.iter()
+            .map(|r| r.get("name").unwrap().as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // A library list that is not strictly in year order (ties, and a stray row) keeps its order.
+    let library = vec![
+        row("L2020", 2020),
+        row("L2010", 2010),
+        row("L2012", 2012),
+        row("L1999", 1999),
+    ];
+    let outside = vec![row("O2005", 2005), row("O2015", 2015), row("O2030", 2030)];
+    let merged = super::super::native::merge_outside_albums(library, outside, Some("max_year"), true);
+    let titles = titles(&merged);
+    let library_order: Vec<_> = titles.iter().filter(|t| t.starts_with('L')).cloned().collect();
+    assert_eq!(library_order, ["L2020", "L2010", "L2012", "L1999"]);
+    // The catalog's are among themselves newest first.
+    let outside_order: Vec<_> = titles.iter().filter(|t| t.starts_with('O')).cloned().collect();
+    assert_eq!(outside_order, ["O2030", "O2015", "O2005"]);
+    assert_eq!(titles.len(), 7);
+    assert_eq!(titles[0], "O2030");
+
+    // No sort, or an unknown one: library first, then the catalog's.
+    let merged =
+        super::super::native::merge_outside_albums(vec![row("L", 1)], vec![row("O", 2)], None, false);
+    assert_eq!(titles_of(&merged), ["L", "O"]);
+
+    fn titles_of(rows: &[octo_core::json::dom::Node]) -> Vec<String> {
+        rows.iter()
+            .map(|r| r.get("name").unwrap().as_str().unwrap().to_string())
+            .collect()
+    }
 }
 
 #[tokio::test]
